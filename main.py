@@ -88,6 +88,52 @@ def show_history(db: Session, ticket_id: int):
     print("--- End of History ---\n")
 
 
+def get_customer_context(db: Session, customer_name: str, current_ticket_id: int) -> str:
+    """
+    Fetch past tickets and notes for a customer to provide context to the agent.
+    
+    Returns a formatted string with customer history, or empty string if no history.
+    """
+    # Find all tickets for this customer (excluding current ticket)
+    past_tickets = db.query(Ticket).filter(
+        Ticket.customer_name.ilike(f"%{customer_name}%"),
+        Ticket.id != current_ticket_id
+    ).order_by(Ticket.created_at.desc()).limit(5).all()
+    
+    if not past_tickets:
+        return ""
+    
+    context = "\n[CUSTOMER HISTORY - This customer has contacted us before]\n"
+    context += "=" * 50 + "\n"
+    
+    for ticket in past_tickets:
+        context += f"\nTicket #{ticket.id} ({ticket.category}) - {ticket.status.upper()}\n"
+        context += f"Subject: {ticket.subject}\n"
+        context += f"Date: {ticket.created_at.strftime('%Y-%m-%d')}\n"
+        
+        # Get messages for this ticket, especially internal notes
+        messages = db.query(Message).filter(
+            Message.ticket_id == ticket.id
+        ).order_by(Message.created_at).all()
+        
+        # Show internal notes and a summary
+        notes = [m for m in messages if m.agent_type == "internal" or "[INTERNAL NOTE]" in m.content]
+        if notes:
+            context += "Internal Notes:\n"
+            for note in notes:
+                context += f"  - {note.content}\n"
+        
+        # Show which agents handled it
+        agent_types = set(m.agent_type for m in messages if m.agent_type and m.agent_type not in ["internal", "system"])
+        if agent_types:
+            context += f"Handled by: {', '.join(agent_types)}\n"
+    
+    context += "=" * 50 + "\n"
+    context += "Use this context to provide personalized, informed support.\n\n"
+    
+    return context
+
+
 def check_for_transfer(response_text: str) -> tuple:
     """
     Check if the agent response contains a transfer signal.
@@ -108,14 +154,24 @@ def get_agent_response_and_save(
     db: Session,
     ticket: Ticket,
     user_message: str,
-    conversation_history: list
+    conversation_history: list,
+    include_customer_context: bool = True
 ) -> tuple:
     """Get response from agent and save to database."""
+    # Build message with customer context if this is the first message
+    message_with_context = user_message
+    
+    if include_customer_context and len(conversation_history) == 0:
+        # First message - inject customer history
+        customer_context = get_customer_context(db, ticket.customer_name, ticket.id)
+        if customer_context:
+            message_with_context = customer_context + user_message
+    
     # Get agent response
     agent_type, response_text = AgentRouter.get_response(
         category=ticket.category,
         ticket_id=ticket.id,
-        message=user_message,
+        message=message_with_context,
         conversation_history=conversation_history
     )
     
@@ -208,8 +264,31 @@ def chat_loop(db: Session, ticket: Ticket, initial_message: str):
         if was_transferred:
             print(f"[Transferring to {agent_type} support...]\n")
             current_agent = agent_type
-            # Clear history for new agent context (optional - keeps context cleaner)
-            # conversation_history = []
+            
+            # Get a follow-up response from the new agent with customer context
+            customer_context = get_customer_context(db, ticket.customer_name, ticket.id)
+            if customer_context:
+                # New agent gets context + summary of current issue
+                transfer_context = customer_context + f"[TRANSFER NOTE] Customer was just transferred from another agent. Their current issue: {user_input}"
+                _, followup_response = AgentRouter.get_response(
+                    category=ticket.category,
+                    ticket_id=ticket.id,
+                    message=transfer_context,
+                    conversation_history=conversation_history
+                )
+                # Check if followup also triggered transfer (avoid loops)
+                _, _, followup_text = check_for_transfer(followup_response)
+                response = followup_text
+                
+                # Save the new agent's response
+                followup_msg = Message(
+                    ticket_id=ticket.id,
+                    role="assistant",
+                    agent_type=agent_type,
+                    content=response,
+                )
+                db.add(followup_msg)
+                db.commit()
         
         print(f"Agent ({current_agent}): {response}\n")
         
